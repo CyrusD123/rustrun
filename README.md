@@ -5,8 +5,6 @@ Run a standalone Rust file without creating a Cargo project or writing a
 
 ```rust
 #!/usr/bin/env rustrun
-// deps: serde[derive], serde_json
-
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -18,14 +16,112 @@ fn main() {
 ```
 
 ```console
-$ rustrun point.rs
+$ rustrun --yes point.rs
+rustrun: adding inferred dependencies:
+  + serde 1.0.229, 1808.2M downloads
+  + serde_json 1.0.154, 1715.9M downloads
+rustrun: enabling feature `derive` of `serde`
 {"x":1,"y":2}
 ```
 
-You list dependencies by **name only**. rustrun picks their versions the way
-`cargo add` does. The long-term goal is to need no header at all, with crates and
-features inferred from the script's `use` statements and macros. This
-version is the first step toward that.
+No header or `Cargo.toml` is needed. rustrun **infers dependencies from the
+compiler's own errors**: it builds the script, reads rustc's diagnostics for
+crates it couldn't find and for items behind a disabled feature, adds them,
+and builds again. Versions are picked the way `cargo add` picks them. What
+it learns is saved, so the next run starts with the full dependency set.
+
+You can still list dependencies in an [optional header](#the-header), for
+example to pin a version or to use a crate the safety checks flag.
+
+## How inference works
+
+1. **Build** the script with the dependencies known so far.
+2. **Read the errors** (`--message-format=json`):
+   - *Missing crates* come from E0432/E0433, "you might be missing a crate
+     named `x`". rustc reports every missing crate from one compile.
+   - *Crates needed only by macro output* come from E0463, for example
+     `serde_derive`'s generated code needs `serde`. These appear one round
+     later.
+   - *Missing features* come from rustc's note "the item is gated behind the
+     `fs` feature". That covers ordinary items (modules, functions, types)
+     in any crate.
+   - rustc gives no hint for **macros** (`#[derive(Serialize)]`,
+     `#[tokio::main]`), **methods** (`Uuid::new_v4`) or **trait impls**
+     (`Version: Serialize` needs semver's `serde` feature). For those,
+     rustrun reads the dependency's source, which Cargo already downloaded.
+     It finds where the item is defined, re-exported or implemented, and
+     collects the `#[cfg(feature = ...)]` gates on the way, including ones
+     applied by wrapper macros like tokio's `cfg_rt! { ... }`. A small
+     built-in table is the fallback.
+3. **Pick a package for each missing crate.** The name in the code is a
+   *library* name, which isn't always the package name. rustrun also looks
+   up `rust-X`, `X-rs` and `X-rust`, and `md-5` for `md5`, then ranks them:
+   crates with no safety concerns first, then by downloads. So `use ini`
+   gets the `rust-ini` package. If the choice doesn't fit, it swaps to the
+   next one and rebuilds. "Doesn't fit" means rustc still can't find the
+   library, or the code uses items the crate doesn't have (`md5::compute`
+   exists in `md5`, not in `md-5`). A typo or an old API looks the same, so
+   rustrun counts how many of the code's `md5::…` paths each crate is
+   missing. If no alternative does better, it goes back to the best one and
+   shows the errors against that crate.
+4. **Check and approve new crates** (see [Safety](#safety)). The list shows
+   any alternatives too, since approving a crate approves them. Features of
+   crates you already depend on are added without asking.
+5. **Rebuild.** Most scripts settle in 1–3 rounds, capped at 8.
+6. After a successful build, rustc's `unused_crate_dependencies` lint
+   removes inferred crates the script turned out not to use. Crates you
+   listed in the header are never removed.
+
+Because rustc does real name resolution and macro expansion, a local module,
+a macro-generated item or a glob import is never mistaken for a crate.
+
+### Safety
+
+Installing crates named in LLM-written code is risky. An attacker can
+publish a crate under a name models tend to invent ("slopsquatting"), and
+build scripts and proc macros run arbitrary code at compile time. So
+inferred crates are never added silently. Each one is checked against
+crates.io metadata and flagged if it:
+
+- has fewer than 10,000 downloads,
+- was first published less than 30 days ago,
+- looks like a one-letter typo of a `std` module (`colections`), or
+- couldn't be checked (for example, crates.io was unreachable).
+
+Then:
+
+| How you run it            | Crates with no flags      | Flagged crates                      |
+|---------------------------|---------------------------|-------------------------------------|
+| In a terminal             | asks `Add them? [y/N]`    | asks you to type `yes`              |
+| `--yes` / `RUSTRUN_YES=1` | added                     | **refused**: list them in the header |
+| No terminal, no `--yes`   | refused, with the header line to paste | refused               |
+
+Crates you list in the header are your explicit choice and aren't checked.
+Approved crates are remembered, so you're only asked once.
+
+## Using rustrun from an AI agent
+
+Agents usually run commands without a terminal, so rustrun can't ask them
+to approve crates. Instructions for an agent:
+
+- **Run scripts with `rustrun --yes script.rs`**, or set `RUSTRUN_YES=1`.
+  Without it, rustrun stops before adding any inferred crate.
+- **Don't write a `Cargo.toml`.** Write the script with a normal `fn main()`
+  and let rustrun work out the dependencies.
+- **If rustrun refuses a crate or can't infer one, add a header and re-run.**
+  rustrun's output says what to add, and when it refuses a crate it prints
+  the exact line to paste at the top of the script:
+
+  | rustrun says                                            | Add to the header                                 |
+  |---------------------------------------------------------|---------------------------------------------------|
+  | `refusing to add flagged crates` … `// deps: some_crate` | that line, **only if** the crate is really the one you meant; a flagged name may be a typo or a malicious look-alike |
+  | `no crate by that name on crates.io`                    | nothing: fix the name in the code, or use the real package name (`// deps: rust-ini` for `use ini`) |
+  | errors from a crate it added that you didn't mean        | `// deps: !wrong_crate`, plus the right one       |
+  | errors because the code targets an older API             | a version pin, e.g. `// deps: rand@0.8`           |
+  | a std-module name you meant as a crate (`use time::…`)   | `// deps: time`                                   |
+
+  Header lines are plain comments, so they also show a reviewer exactly
+  which crates the script uses.
 
 ## Install
 
@@ -59,6 +155,7 @@ comment: everything after `deps:` or `edition:` is read as part of the value.
 | `name`        | resolve the newest suitable version from crates.io                    |
 | `name@REQ`    | use the Cargo requirement `REQ` as-is (`0.8`, `=1.2.3`, `~0.4`, `>=1`) |
 | `name[a, b]`  | turn on features `a` and `b`                                          |
+| `!name`       | never infer `name` (overrides a wrong guess)                          |
 
 - Separate entries with commas. You can repeat `deps:` on several lines, and
   `//`, `//!`, `///` and `/* ... */` comments all work.
@@ -144,8 +241,15 @@ rustrun [OPTIONS] <SCRIPT> [ARGS]...
       --print-manifest  print the generated Cargo.toml instead of running
       --update          re-resolve versions of crates without an explicit @REQ
       --clean           delete this script's cached project
+  -y, --yes             add inferred crates that pass the safety checks without
+                        asking (env: RUSTRUN_YES)
+      --no-infer        use only the header; don't infer dependencies
+                        (env: RUSTRUN_NO_INFER)
       --cache-dir DIR   where generated projects live (env: RUSTRUN_CACHE_DIR)
 ```
+
+`--print-manifest` shows the header's dependencies plus everything inferred
+so far. It doesn't build, so it doesn't infer anything new.
 
 Everything after `SCRIPT` goes to the script, including things that look like
 rustrun flags (`rustrun s.rs --release` passes `--release` to `s.rs`). The
@@ -165,25 +269,36 @@ $ cargo test --test network -- --ignored   # tests against real crates.io
 
 | Where                   | What it covers                                                        |
 |-------------------------|-----------------------------------------------------------------------|
-| `src/header.rs`         | header grammar, comment styles, shebangs, error messages               |
+| `src/header.rs`         | header grammar, comment styles, shebangs, `!name`, error messages      |
+| `src/diagnostics.rs`    | reading rustc's JSON errors, tested against captured real output in `tests/fixtures/diagnostics/` |
+| `src/infer.rs`          | saved inference state, merging with the header, package-name variants, the fallback feature table |
+| `src/gates.rs`          | finding `cfg(feature)` gates in a dependency's source (`syn`), including wrapper macros and negative gates |
+| `src/safety.rs`         | crates.io metadata, slopsquatting checks, approval                     |
 | `src/resolve.rs`        | index layout, yanked / pre-release / MSRV selection, features, caching |
 | `src/manifest.rs`       | generated TOML, path escaping                                          |
 | `src/project.rs`        | cache layout, package-name sanitizing                                  |
 | `tests/local_imports.rs`| `mod`, `#[path]`, `include!`, `include_str!`, symlinks, cwd semantics, rebuilds |
 | `tests/cli.rs`          | args, exit codes, errors, version resolution against a fake on-disk index |
-| `tests/network.rs`      | real crates and features from crates.io (`#[ignore]`d by default)     |
+| `tests/infer.rs`        | the whole inference loop against fake crates Cargo really compiles: rounds, features, approval, pruning |
+| `tests/network.rs`      | real crates, features and inference against crates.io (`#[ignore]`d by default) |
 
-The offline tests never touch the network. `RUSTRUN_INDEX` points them at a
-fake sparse index written to a temp directory.
+The offline tests never touch the network. `RUSTRUN_INDEX` and `RUSTRUN_API`
+point them at a fake sparse index and fake crates.io metadata, and a vendored
+directory source supplies crate sources Cargo can compile.
 
 ## Roadmap
 
 - [x] **First pass:** names in a comment header, versions resolved
       automatically, multi-file scripts compiled in place
-- [ ] Infer crates automatically, so no header is needed (design:
-      [docs/dependency-inference.md](docs/dependency-inference.md))
-- [ ] Infer features (e.g. `#[derive(Serialize)]` means `serde/derive`)
-- [ ] Disambiguate crate names (renamed crates, module name ≠ crate name)
+- [x] Infer crates and features from compiler errors, so no header is
+      needed (design: [docs/dependency-inference.md](docs/dependency-inference.md))
+- [x] Library names that differ from the package name (`use ini` is the
+      `rust-ini` package; `md5` vs `md-5`), found by name patterns and
+      settled by compile errors
+- [x] Find feature gates in a dependency's source (macros, methods and
+      trait impls, which rustc gives no hint about)
+- [ ] Retry an older major version when code was written against an old API
+- [ ] Typosquat checks against popular crate names (not only `std` modules)
 - [ ] Local path dependencies, `default-features = false`, multi-comparator
       requirements (`>=1.2, <1.5`, which can't be written in the header yet
       because commas separate entries)

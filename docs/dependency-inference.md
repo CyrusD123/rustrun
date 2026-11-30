@@ -1,8 +1,10 @@
 # Design: inferring dependencies without a header
 
-Status: **proposed**. This is roadmap item 2: work out which crates a script
-uses from its `use` statements, namespaced paths and macros, so the
-`// deps:` header becomes optional.
+Status: **implemented** (first version). This is roadmap item 2: work out
+which crates a script uses from its `use` statements, namespaced paths and
+macros, so the `// deps:` header becomes optional. See
+[What was built](#what-was-built) for how the implementation differs from the
+original plan below.
 
 ## Summary
 
@@ -210,3 +212,100 @@ selection, rust-version awareness and caching don't change.
   inferred crates are correct, how many real ones are found, and how many
   rounds it takes. This covers the project's "run any Rust file without
   modifications" success metric.
+
+## What was built
+
+The loop above is implemented in `src/lib.rs` (`run`, `infer_round`), with
+the parsing in `src/diagnostics.rs`, the saved state and feature table in
+`src/infer.rs`, and the safety checks in `src/safety.rs`. These follow-up
+probes changed the plan:
+
+| Finding (rustc 1.99.1) | Effect on the design |
+|---|---|
+| A missing `cfg(feature)` item gets the label "the item is gated behind the `F` feature", with a span inside the dependency's source (`tokio-1.54.1/src/...`) | **Features are inferred generically**, for any crate. The feature table shrank to cases with no hint: derive macros (`serde`, `clap`, `strum`), `#[tokio::main]`, `Uuid::new_v4`, a few methods |
+| `lazy_static!` with the crate present: "`lazy_static` is in scope, but it is a crate, not a macro" | **No macro → crate table.** In edition 2018+ a macro used without an import fails even with the dependency present, so adding the crate can never make it compile. rustc's own error already says what to import |
+| `use time::Duration` (meant `std::time`) gets "a similar path exists" and no crate hint | Forgetting `std::` is **not** treated as a missing crate. The flip side: the real `time` crate is never inferred and needs `// deps: time` |
+| `--force-warn unused_crate_dependencies` stays a warning under `#![deny(warnings)]` | Pruning wrong guesses can't break strict scripts. It goes through `cargo rustc --bin`, so dependencies aren't rebuilt |
+| A proc macro that generates `extern crate x` gives E0463; one that generates `::x::path` gives E0433 whose span is the derive name | The crate name is taken from the message's first `quoted` name, and the path-start check only applies when the span is that name |
+
+Other decisions:
+
+- **Matching on error codes, not message text.** The only text checks are
+  coarse: the diagnostic mentions "crate", and the first `quoted` name.
+- **Approval.** `--yes` accepts only crates with no concerns. A flagged crate
+  is never added automatically: listing it in the header is the explicit
+  opt-in. In a terminal, flagged crates need `yes` typed out in full.
+- **Thresholds.** Fewer than 10,000 downloads, or first published less than
+  30 days ago. A `std` lookalike means one edit away from a `std` module, for
+  names of 5+ characters. Metadata comes from `crates.io/api/v1/crates/<name>?include=`
+  (about 1 KB), at most one request per second.
+- **State.** Approved crates and inferred features are saved in
+  `inferred.json` in the script's cache directory. Header crates are never
+  pruned. `!name` in the header removes and blocks an inferred crate.
+
+### Known gaps
+
+1. **Import name ≠ package name**: *partly solved.* For each missing
+   library `X`, rustrun also looks up `rust-X`, `X-rs`, `X-rust`, and
+   `md-5`-style names (a hyphen before trailing digits). It ranks them
+   clean-first, then by downloads. A mismatch sends it to the next approved
+   alternative: either rustc still can't find `X`, or the code's `X::item`
+   paths don't exist and no feature explains why. Against the real registry,
+   `use ini` gets `rust-ini`, and `md5::compute` tries `md-5`, then swaps to
+   `md5`. A typo (`md5::compte`) or an old API produces the same errors, so
+   each crate tried is scored by how many `ident::` paths it fails to
+   provide. Once the alternatives run out, rustrun goes back to the
+   best-scoring one, so the final errors and note are about the most
+   plausible crate. What's left: library names that follow no pattern, and renamed
+   dependencies. Both need the header; a generated table (see below) would
+   cover the first.
+2. **Typosquats of popular crates** (`serde_jsno`) are only caught by the
+   download and age checks, not by name similarity. That would need a
+   bundled list of popular crate names.
+3. **API version mismatch** (code written for an older major version) isn't
+   handled.
+4. **`#[cfg]`-disabled code** is invisible to rustc on this platform, so
+   platform-specific crates aren't inferred, and the script isn't portable
+   without a header.
+5. **Features rustc doesn't name**: *solved by reading the source.*
+   rustc's "gated behind" note covers ordinary items (modules, functions,
+   types, consts) in **every** crate. It is silent, also in every crate, for
+   macros, for methods and associated functions, and for trait impls. Trait
+   impls are the most common: uuid, chrono, url, semver, indexmap and many
+   others put their serde support behind a feature.
+
+   `src/gates.rs` handles all three. It reads the dependency's source (found
+   with `cargo metadata --filter-platform <host> --offline`) with `syn`,
+   starting at `lib.rs` and following `mod` declarations and `#[path]`. It
+   finds the item's definition, its `pub use` re-export, or the matching
+   `impl Trait for Type`, and collects every gate on the way: on the item,
+   on its modules, on its impl block, and inside `cfg_*!` wrapper macros
+   (their `macro_rules!` bodies are scanned for `#[cfg]`). Selection rules,
+   each prompted by a real crate:
+   - For a missing *derive*, only macro definitions and re-exports from
+     optional dependencies count. serde re-exports the `Serialize` trait
+     ungated and the derive gated, from `serde_derive`.
+   - Variants that need a feature to be *off* lose. tokio defines fallback
+     `main`s under `cfg_not_rt!`.
+   - Then fewest features wins; `any(...)` takes its first option.
+   - An implicit optional-dependency feature (`serde_derive`) maps to the
+     named feature that turns it on (`derive`).
+   - `cfg(test)` / `cfg(docsrs)` copies are ignored.
+
+   Against the real registry, it finds: clap `derive`; tokio `macros` +
+   `rt` + `rt-multi-thread`; uuid `v4`; semver `serde`; serde `derive`; and
+   chrono + uuid `serde` for a struct deriving `Serialize` with `Uuid` and
+   `DateTime<Utc>` fields. On tokio (380 files) the search takes about 0.2s.
+   The table remains as a fallback. Still not handled: gates the source
+   doesn't show, such as impls generated by a crate's own macros, and `cfg`s
+   set by build scripts.
+
+   One bug found on the way: plain `cargo metadata` resolves dependencies
+   for every platform, so `--offline` failed on Android- and wasm-only
+   crates that were never downloaded. The source search then fell back to
+   the table *silently*. It now uses `--filter-platform`, and a failure to
+   read sources is reported as a note.
+6. **`--print-manifest` doesn't build**, so it shows only what's been
+   inferred so far.
+7. **The interactive prompt** is unit-tested with in-memory input. There's
+   no end-to-end TTY test.

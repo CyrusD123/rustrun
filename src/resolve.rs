@@ -142,9 +142,38 @@ impl VersionSource for SparseIndex {
     }
 }
 
+/// A [`SparseIndex`] that is only created when first needed (so scripts
+/// whose versions are all known never build an HTTP client) and that
+/// remembers every answer for the rest of the run, because dependency
+/// inference asks about the same crates several times.
+pub struct LazyIndex {
+    base: String,
+    inner: std::cell::OnceCell<SparseIndex>,
+    memo: std::cell::RefCell<BTreeMap<String, Option<Vec<IndexEntry>>>>,
+}
+
+impl LazyIndex {
+    pub fn new(base: &str) -> Self {
+        LazyIndex { base: base.to_string(), inner: Default::default(), memo: Default::default() }
+    }
+}
+
+impl VersionSource for LazyIndex {
+    fn fetch(&self, name: &str) -> Result<Option<Vec<IndexEntry>>> {
+        let key = name.to_ascii_lowercase();
+        if let Some(hit) = self.memo.borrow().get(&key) {
+            return Ok(hit.clone());
+        }
+        let answer = self.inner.get_or_init(|| SparseIndex::new(&self.base)).fetch(name)?;
+        self.memo.borrow_mut().insert(key, answer.clone());
+        Ok(answer)
+    }
+}
+
 /// Look a crate up, tolerating `_` vs `-` confusion (`use proc_macro2` is
-/// the `proc-macro2` crate). Returns the canonical name and its versions.
-pub fn lookup(source: &dyn VersionSource, name: &str) -> Result<(String, Vec<IndexEntry>)> {
+/// the `proc-macro2` crate). Returns the canonical name and its versions, or
+/// `None` if no spelling exists.
+pub fn find(source: &dyn VersionSource, name: &str) -> Result<Option<(String, Vec<IndexEntry>)>> {
     let mut candidates = vec![name.to_string()];
     for alt in [name.replace('_', "-"), name.replace('-', "_")] {
         if !candidates.contains(&alt) {
@@ -155,10 +184,15 @@ pub fn lookup(source: &dyn VersionSource, name: &str) -> Result<(String, Vec<Ind
         if let Some(entries) = source.fetch(candidate)?
             && let Some(first) = entries.first()
         {
-            return Ok((first.name.clone(), entries));
+            return Ok(Some((first.name.clone(), entries)));
         }
     }
-    bail!("could not find crate `{name}` on crates.io")
+    Ok(None)
+}
+
+/// Like [`find`], but a missing crate is an error.
+pub fn lookup(source: &dyn VersionSource, name: &str) -> Result<(String, Vec<IndexEntry>)> {
+    find(source, name)?.with_context(|| format!("could not find crate `{name}` on crates.io"))
 }
 
 /// Parse `rust-version` values, which may omit minor/patch (`"1.70"`).
@@ -273,13 +307,12 @@ impl ResolutionCache {
 /// whose versions are already known never touch the network.
 pub fn resolve(
     specs: &[DepSpec],
-    source: &mut dyn FnMut() -> Result<Box<dyn VersionSource>>,
+    source: &dyn VersionSource,
     rustc: Option<&Version>,
     cache: &mut ResolutionCache,
     update: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<ResolvedDep>> {
-    let mut source_handle: Option<Box<dyn VersionSource>> = None;
     let mut out = Vec::with_capacity(specs.len());
 
     // Drop cache entries for crates no longer in the header.
@@ -307,11 +340,7 @@ pub fn resolve(
             continue;
         }
 
-        if source_handle.is_none() {
-            source_handle = Some(source()?);
-        }
-        let src = source_handle.as_deref().unwrap();
-        let (package, entries) = lookup(src, &spec.name)?;
+        let (package, entries) = lookup(source, &spec.name)?;
         let sel = select_version(&entries, None, rustc)?;
         check_features(sel.entry, &spec.features)?;
         if sel.ignored_msrv {
@@ -488,9 +517,9 @@ this is not json
         }
     }
 
-    fn fake(calls: &std::rc::Rc<Cell<usize>>) -> impl FnMut() -> Result<Box<dyn VersionSource>> {
+    fn fake(calls: &std::rc::Rc<Cell<usize>>) -> Box<dyn VersionSource> {
         let calls = calls.clone();
-        move || {
+        let make = move || {
             let mut crates = BTreeMap::new();
             let mut e = entry("1.4.2");
             e.name = "proc-macro2".into();
@@ -499,7 +528,15 @@ this is not json
             s.name = "serde".into();
             s.features.insert("derive".into(), vec![]);
             crates.insert("serde".to_string(), vec![s]);
-            Ok(Box::new(FakeIndex { crates, calls: calls.clone() }) as Box<dyn VersionSource>)
+            Box::new(FakeIndex { crates, calls: calls.clone() }) as Box<dyn VersionSource>
+        };
+        make()
+    }
+
+    struct NeverIndex;
+    impl VersionSource for NeverIndex {
+        fn fetch(&self, _: &str) -> Result<Option<Vec<IndexEntry>>> {
+            panic!("index should not be used")
         }
     }
 
@@ -514,7 +551,7 @@ this is not json
         let mut warnings = vec![];
         let specs = [spec("serde[derive]"), spec("proc_macro2"), spec("rand@0.8")];
 
-        let out = resolve(&specs, &mut fake(&calls), None, &mut cache, false, &mut warnings).unwrap();
+        let out = resolve(&specs, &*fake(&calls), None, &mut cache, false, &mut warnings).unwrap();
         assert_eq!(
             out,
             vec![
@@ -528,13 +565,12 @@ this is not json
 
         // Second run: fully served from the cache, the index is never built.
         let before = calls.get();
-        let mut never = || -> Result<Box<dyn VersionSource>> { panic!("index should not be used") };
-        let again = resolve(&specs, &mut never, None, &mut cache, false, &mut vec![]).unwrap();
+        let again = resolve(&specs, &NeverIndex, None, &mut cache, false, &mut vec![]).unwrap();
         assert_eq!(again, out);
         assert_eq!(calls.get(), before);
 
         // `--update` goes back to the index.
-        resolve(&specs, &mut fake(&calls), None, &mut cache, true, &mut vec![]).unwrap();
+        resolve(&specs, &*fake(&calls), None, &mut cache, true, &mut vec![]).unwrap();
         assert!(calls.get() > before);
     }
 
@@ -542,9 +578,9 @@ this is not json
     fn changing_features_invalidates_cache_entry() {
         let calls = std::rc::Rc::new(Cell::new(0));
         let mut cache = ResolutionCache::default();
-        resolve(&[spec("serde")], &mut fake(&calls), None, &mut cache, false, &mut vec![]).unwrap();
+        resolve(&[spec("serde")], &*fake(&calls), None, &mut cache, false, &mut vec![]).unwrap();
         let n = calls.get();
-        resolve(&[spec("serde[derive]")], &mut fake(&calls), None, &mut cache, false, &mut vec![]).unwrap();
+        resolve(&[spec("serde[derive]")], &*fake(&calls), None, &mut cache, false, &mut vec![]).unwrap();
         assert_eq!(calls.get(), n + 1);
     }
 
@@ -552,16 +588,9 @@ this is not json
     fn removed_crates_leave_the_cache() {
         let calls = std::rc::Rc::new(Cell::new(0));
         let mut cache = ResolutionCache::default();
-        resolve(
-            &[spec("serde"), spec("proc-macro2")],
-            &mut fake(&calls),
-            None,
-            &mut cache,
-            false,
-            &mut vec![],
-        )
-        .unwrap();
-        resolve(&[spec("serde")], &mut fake(&calls), None, &mut cache, false, &mut vec![]).unwrap();
+        resolve(&[spec("serde"), spec("proc-macro2")], &*fake(&calls), None, &mut cache, false, &mut vec![])
+            .unwrap();
+        resolve(&[spec("serde")], &*fake(&calls), None, &mut cache, false, &mut vec![]).unwrap();
         assert_eq!(cache.entries.keys().collect::<Vec<_>>(), ["serde"]);
     }
 
@@ -569,14 +598,28 @@ this is not json
     fn unknown_crate_and_bad_feature_errors() {
         let calls = std::rc::Rc::new(Cell::new(0));
         let mut cache = ResolutionCache::default();
-        let err = resolve(&[spec("nope")], &mut fake(&calls), None, &mut cache, false, &mut vec![])
+        let err = resolve(&[spec("nope")], &*fake(&calls), None, &mut cache, false, &mut vec![])
             .unwrap_err()
             .to_string();
         assert!(err.contains("could not find crate `nope`"), "{err}");
-        let err = resolve(&[spec("serde[derp]")], &mut fake(&calls), None, &mut cache, false, &mut vec![])
+        let err = resolve(&[spec("serde[derp]")], &*fake(&calls), None, &mut cache, false, &mut vec![])
             .unwrap_err()
             .to_string();
         assert!(err.contains("does not have feature `derp`"), "{err}");
+    }
+
+    #[test]
+    fn lazy_index_memoizes_and_reads_local_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(index_path("demo"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"name":"demo","vers":"1.0.0"}"#).unwrap();
+        let idx = LazyIndex::new(dir.path().to_str().unwrap());
+        assert_eq!(idx.fetch("demo").unwrap().unwrap()[0].vers, "1.0.0");
+        assert!(idx.fetch("missing").unwrap().is_none());
+        // Served from memory once seen, even if the file disappears.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(idx.fetch("Demo").unwrap().unwrap().len(), 1);
     }
 
     #[test]

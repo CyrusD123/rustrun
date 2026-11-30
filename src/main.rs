@@ -3,9 +3,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use clap::builder::BoolishValueParser;
 
-/// Run a standalone Rust script. Dependencies are listed by name in a
-/// `// deps: ...` comment; versions are resolved from crates.io.
+/// Run a standalone Rust script. Missing dependencies are inferred from
+/// compiler errors (or listed in a `// deps: ...` comment); versions are
+/// resolved from crates.io.
 #[derive(Parser, Debug)]
 #[command(name = "rustrun", version)]
 struct Cli {
@@ -25,6 +27,14 @@ struct Cli {
     #[arg(long)]
     clean: bool,
 
+    /// Add inferred dependencies without asking, if they pass the safety checks.
+    #[arg(long, short = 'y', env = "RUSTRUN_YES", value_parser = BoolishValueParser::new())]
+    yes: bool,
+
+    /// Use only the `// deps:` header; don't infer dependencies from compiler errors.
+    #[arg(long, env = "RUSTRUN_NO_INFER", value_parser = BoolishValueParser::new())]
+    no_infer: bool,
+
     /// Where to keep generated projects [default: the OS cache dir].
     #[arg(long, env = "RUSTRUN_CACHE_DIR", value_name = "DIR")]
     cache_dir: Option<PathBuf>,
@@ -32,6 +42,10 @@ struct Cli {
     /// Sparse registry index URL (or a local directory laid out like one).
     #[arg(long, env = "RUSTRUN_INDEX", value_name = "URL|DIR", hide = true)]
     index: Option<String>,
+
+    /// crates.io API URL (or a directory of `<crate>.json` files).
+    #[arg(long, env = "RUSTRUN_API", value_name = "URL|DIR", hide = true)]
+    api: Option<String>,
 
     /// The script to run.
     script: PathBuf,
@@ -42,7 +56,7 @@ struct Cli {
 }
 
 /// rustrun's options that take a separate value (`--cache-dir DIR`).
-const VALUE_OPTIONS: &[&str] = &["--cache-dir", "--index"];
+const VALUE_OPTIONS: &[&str] = &["--cache-dir", "--index", "--api"];
 
 /// Split argv so that everything after the script path belongs to the
 /// script, even things that look like rustrun flags (`script.rs --release`).
@@ -80,6 +94,9 @@ fn main() -> ExitCode {
         clean: cli.clean,
         cache_dir: cli.cache_dir,
         index: cli.index,
+        api: cli.api,
+        yes: cli.yes,
+        no_infer: cli.no_infer,
     };
     match rustrun::run(&opts) {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),

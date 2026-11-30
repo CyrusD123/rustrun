@@ -21,6 +21,7 @@
 //! name@REQ        -> REQ is any Cargo version requirement, used verbatim
 //! name[f1, f2]    -> enable features f1 and f2
 //! name@REQ[f1]    -> both (the `[..]` and `@..` parts may appear in either order)
+//! !name           -> never infer this crate (overrides a wrong guess)
 //! ```
 
 use anyhow::{Context, Result, bail};
@@ -47,6 +48,8 @@ impl DepSpec {
 pub struct Header {
     pub deps: Vec<DepSpec>,
     pub edition: Option<String>,
+    /// Crates written as `!name`: dependency inference must never add them.
+    pub exclude: Vec<String>,
 }
 
 const EDITIONS: &[&str] = &["2015", "2018", "2021", "2024"];
@@ -110,7 +113,18 @@ fn apply_directive(header: &mut Header, text: &str) -> Result<()> {
             if item.is_empty() {
                 continue;
             }
+            if let Some(name) = item.strip_prefix('!') {
+                let name = name.trim();
+                validate_crate_name(name)?;
+                if !header.exclude.iter().any(|e| e == name) {
+                    header.exclude.push(name.to_string());
+                }
+                continue;
+            }
             merge(&mut header.deps, parse_dep(item)?)?;
+        }
+        if let Some(both) = header.exclude.iter().find(|e| header.deps.iter().any(|d| &d.name == *e)) {
+            bail!("`{both}` is both listed and excluded (`!{both}`)");
         }
     } else if let Some(value) = strip_keyword(text, "edition") {
         let value = value.trim();
@@ -388,6 +402,17 @@ mod tests {
             deps("//   deps:   rand ,  , serde ,  "),
             vec![dep("rand", None, &[]), dep("serde", None, &[])]
         );
+    }
+
+    #[test]
+    fn exclusions() {
+        let h = parse("// deps: rand, !utils\n// deps: !gen, !utils").unwrap();
+        assert_eq!(h.deps, vec![dep("rand", None, &[])]);
+        assert_eq!(h.exclude, ["utils", "gen"]);
+        let err = format!("{:#}", parse("// deps: rand, !rand").unwrap_err());
+        assert!(err.contains("both listed and excluded"), "{err}");
+        assert!(parse("// deps: !").is_err());
+        assert!(parse("// deps: !a@1").is_err());
     }
 
     #[test]
