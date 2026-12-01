@@ -128,6 +128,13 @@ every dependency. Drop any inferred dependency it reports and save the result.
 This only cleans up afterwards: the unneeded crate's build script has
 already run.
 
+Since Cargo 1.100, Cargo passes `--json=...,unused-externs-silent` to rustc,
+which turns this warning into a private report that Cargo doesn't forward.
+rustrun therefore sets itself as `RUSTC_WORKSPACE_WRAPPER`, which Cargo runs
+only for the script crate. The wrapper removes `unused-externs-silent` before
+running rustc, keeping any wrapper the user had already set, so the warning
+shows up in Cargo's JSON output again (`src/rustc_wrapper.rs`).
+
 ## What the compiler can't tell us
 
 1. **Typos.** `colections` looks exactly like a missing crate. Filters:

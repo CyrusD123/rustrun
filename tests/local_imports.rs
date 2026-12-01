@@ -131,7 +131,7 @@ fn runtime_relative_paths_use_callers_cwd() {
     println!("{}", std::env::current_dir().unwrap().display());
 }"#,
     );
-    let work = f.path("work").canonicalize().unwrap();
+    let work = dunce::canonicalize(f.path("work")).unwrap();
     let out = f.cmd().current_dir(&work).arg(&script).output().unwrap();
     assert_success(&out);
     let stdout = String::from_utf8(out.stdout).unwrap();
@@ -151,7 +151,7 @@ fn script_location_env_vars() {
     println!("{}", env!("RUSTRUN_SCRIPT_DIR"));
 }"#,
     );
-    let canon = script.canonicalize().unwrap();
+    let canon = dunce::canonicalize(&script).unwrap();
     let dir = canon.parent().unwrap().to_str().unwrap().to_string();
     let out = f.run_ok(&[script.to_str().unwrap()]);
     assert_eq!(out, format!("{}\n{dir}\n{dir}\n", canon.display()));

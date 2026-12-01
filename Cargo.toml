@@ -10,6 +10,7 @@ readme = "README.md"
 keywords = ["script", "cargo", "scripting", "dependencies"]
 categories = ["command-line-utilities", "development-tools::cargo-plugins"]
 exclude = ["/.github"]
+repository = "https://github.com/CyrusD123/rustrun"
 # `examples/` holds rustrun *scripts*, not Cargo examples of this crate.
 autoexamples = false
 
@@ -17,6 +18,7 @@ autoexamples = false
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 dirs = "7.0.0"
+dunce = "1.0.5"
 proc-macro2 = "1.0.107"
 semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -26,4 +28,5 @@ toml = "1.2.1"
 ureq = "3.5.1"
 
 [dev-dependencies]
+dunce = "1.0.5"
 tempfile = "3.27.0"

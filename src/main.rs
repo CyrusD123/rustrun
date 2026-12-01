@@ -83,6 +83,9 @@ fn split_argv(argv: Vec<OsString>) -> (Vec<OsString>, Vec<OsString>) {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = rustrun::rustc_wrapper::run_if_wrapper() {
+        return code;
+    }
     let (ours, script_args) = split_argv(std::env::args_os().collect());
     let cli = Cli::parse_from(ours);
     let opts = rustrun::Options {

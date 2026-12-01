@@ -18,6 +18,7 @@ pub mod infer;
 pub mod manifest;
 pub mod project;
 pub mod resolve;
+pub mod rustc_wrapper;
 pub mod safety;
 
 use std::cell::OnceCell;
@@ -66,9 +67,7 @@ struct Script {
 }
 
 fn load_script(opts: &Options) -> Result<Script> {
-    let path = opts
-        .script
-        .canonicalize()
+    let path = dunce::canonicalize(&opts.script)
         .with_context(|| format!("cannot find script `{}`", opts.script.display()))?;
     if !path.is_file() {
         bail!("`{}` is not a file", opts.script.display());
@@ -170,6 +169,8 @@ fn build(ctx: &Ctx, p: &Prepared, release: bool) -> Result<BuildOutcome> {
         .env("RUSTRUN_SCRIPT_DIR", script_dir(&ctx.script.path))
         .env("RUSTRUN_SCRIPT_PATH", &ctx.script.path)
         .stdin(Stdio::null());
+    // Cargo 1.100+ hides the lint above from us unless rustc runs through our wrapper.
+    rustc_wrapper::configure(&mut cmd);
     let out = cmd.output().context("failed to run `cargo` (is it installed and on PATH?)")?;
     let profile = if release { "release" } else { "debug" };
     Ok(BuildOutcome {
@@ -531,9 +532,7 @@ fn infer_round(
 /// The whole pipeline. Returns the process exit code.
 pub fn run(opts: &Options) -> Result<i32> {
     if opts.clean {
-        let script = opts
-            .script
-            .canonicalize()
+        let script = dunce::canonicalize(&opts.script)
             .with_context(|| format!("cannot find script `{}`", opts.script.display()))?;
         let root = opts.cache_dir.clone().unwrap_or_else(project::default_cache_root);
         let dir = project::project_dir(&root, &script);

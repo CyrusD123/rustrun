@@ -84,7 +84,7 @@ fn compile_errors_are_reported_with_original_path() {
     let err = stderr(&out);
     assert!(err.contains("mismatched types"), "{err}");
     // Diagnostics point at the user's real file, not a copy.
-    let real = f.path("broken.rs").canonicalize().unwrap();
+    let real = dunce::canonicalize(f.path("broken.rs")).unwrap();
     assert!(err.contains(real.to_str().unwrap()), "{err}");
 }
 
@@ -194,7 +194,7 @@ fn manifest_points_at_original_script() {
     fake_index(&f);
     f.write("sub dir/tool.rs", "fn main() {}\n");
     let m = manifest(&f, "sub dir/tool.rs");
-    let real = f.path("sub dir/tool.rs").canonicalize().unwrap();
+    let real = dunce::canonicalize(f.path("sub dir/tool.rs")).unwrap();
     assert_eq!(m["bin"][0]["path"].as_str(), Some(real.to_str().unwrap()));
     assert_eq!(m["package"]["edition"].as_str(), Some("2024"));
 }
