@@ -233,6 +233,72 @@ fn explicit_versions_are_used_verbatim_without_the_index() {
 }
 
 #[test]
+fn multi_comparator_requirements_and_default_features_off() {
+    let f = Fixture::new(); // explicit versions need no index
+    f.write("m.rs", "// deps: rand@>=0.8, <0.10, tokio@1[-default, rt]\nfn main() {}\n");
+    let m = manifest(&f, "m.rs");
+    assert_eq!(m["dependencies"]["rand"].as_str(), Some(">=0.8, <0.10"));
+    let tokio = m["dependencies"]["tokio"].as_table().unwrap();
+    assert_eq!(tokio["version"].as_str(), Some("1"));
+    assert_eq!(tokio["default-features"].as_bool(), Some(false));
+    assert_eq!(tokio["features"].as_array().unwrap().len(), 1);
+}
+
+const HELPERS_TOML: &str = "[package]\nname = \"my-helpers\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                            [features]\ndefault = [\"loud\"]\nloud = []\n";
+const HELPERS_LIB: &str = "pub fn greet() -> String {\n\
+                           let s = String::from(\"hi\");\n\
+                           if cfg!(feature = \"loud\") { s.to_uppercase() } else { s }\n}\n";
+
+#[test]
+fn path_dependencies_are_relative_to_the_script() {
+    let f = Fixture::new(); // and no index: path dependencies never use it
+    f.write("libs/my-helpers/Cargo.toml", HELPERS_TOML);
+    f.write("libs/my-helpers/src/lib.rs", HELPERS_LIB);
+    let before = snapshot(&f.path("libs"));
+
+    f.write(
+        "scripts/a.rs",
+        "// deps: my_helpers@../libs/my-helpers\nfn main() { println!(\"{}\", my_helpers::greet()); }\n",
+    );
+    assert_eq!(f.run_ok(&["scripts/a.rs"]), "HI\n");
+    // Relative to the script, not the working directory.
+    let out = f.cmd().current_dir(f.path("libs")).arg(f.path("scripts/a.rs")).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "HI\n");
+
+    // Another name for it, and its default features off.
+    f.write(
+        "scripts/b.rs",
+        "// deps: utils@../libs/my-helpers[-default]\nfn main() { println!(\"{}\", utils::greet()); }\n",
+    );
+    assert_eq!(f.run_ok(&["scripts/b.rs"]), "hi\n");
+    let m = manifest(&f, "scripts/b.rs");
+    let utils = m["dependencies"]["utils"].as_table().unwrap();
+    assert_eq!(utils["package"].as_str(), Some("my-helpers"));
+    let lib = dunce::canonicalize(f.path("libs/my-helpers")).unwrap();
+    assert_eq!(utils["path"].as_str(), lib.to_str());
+
+    assert_eq!(snapshot(&f.path("libs")), before, "nothing is written into the library");
+}
+
+#[test]
+fn bad_path_dependencies_are_reported() {
+    let f = Fixture::new();
+    f.write("lib/Cargo.toml", HELPERS_TOML);
+    for (header, needle) in [
+        ("// deps: x@./nope", "is not a directory"),
+        ("// deps: x@./lib[fast]", "does not have feature `fast` (available: `default`, `loud`)"),
+    ] {
+        f.write("p.rs", &format!("{header}\nfn main() {{}}\n"));
+        let out = f.run(&["p.rs"]);
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert!(err.contains("path dependency `x`") && err.contains(needle), "{header}: {err}");
+    }
+}
+
+#[test]
 fn resolved_versions_are_remembered() {
     let f = Fixture::new();
     fake_index(&f);

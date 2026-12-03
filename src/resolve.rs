@@ -12,6 +12,9 @@
 //! The chosen version is written to the generated manifest as a caret
 //! requirement (`serde = "1.0.229"`) and remembered in the script's cache
 //! directory, so later runs are offline and reproducible until `--update`.
+//!
+//! Path dependencies (`mylib@../mylib`) never touch the index: their
+//! package name and features come from the local `Cargo.toml`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -22,6 +25,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 use crate::header::DepSpec;
+use crate::infer::normalize;
 
 pub const DEFAULT_INDEX: &str = "https://index.crates.io";
 
@@ -254,7 +258,10 @@ pub fn select_version<'a>(
 /// Fail early (with a useful list) instead of letting Cargo reject the
 /// manifest with a less specific message.
 pub fn check_features(entry: &IndexEntry, wanted: &[String]) -> Result<()> {
-    let available = entry.available_features();
+    check_available(&format!("{} {}", entry.name, entry.vers), &entry.available_features(), wanted)
+}
+
+fn check_available(what: &str, available: &BTreeSet<String>, wanted: &[String]) -> Result<()> {
     let missing: Vec<&String> = wanted.iter().filter(|f| !available.contains(*f)).collect();
     if missing.is_empty() {
         return Ok(());
@@ -265,17 +272,94 @@ pub fn check_features(entry: &IndexEntry, wanted: &[String]) -> Result<()> {
     } else {
         format!("available: {}", list(available.iter().collect()))
     };
-    bail!("{} {} does not have feature {} ({avail})", entry.name, entry.vers, list(missing))
+    bail!("{what} does not have feature {} ({avail})", list(missing))
+}
+
+/// What a local crate's `Cargo.toml` says about itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPackage {
+    pub name: String,
+    /// Features a dependent may enable, including implicit ones from
+    /// optional dependencies (as for [`IndexEntry::available_features`]).
+    pub features: BTreeSet<String>,
+}
+
+/// Read the package in directory `dir`.
+pub fn local_package(dir: &Path) -> Result<LocalPackage> {
+    let manifest = dir.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).with_context(|| {
+        if dir.is_dir() {
+            format!("{} has no Cargo.toml", dir.display())
+        } else {
+            format!("{} is not a directory", dir.display())
+        }
+    })?;
+    let table: toml::Table =
+        toml::from_str(&text).with_context(|| format!("parsing {}", manifest.display()))?;
+    let name = table
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .with_context(|| {
+            format!("{} has no `[package] name` (a workspace? name one of its members)", manifest.display())
+        })?
+        .to_string();
+    let explicit = table.get("features").and_then(|f| f.as_table());
+    let mut features: BTreeSet<String> = explicit.into_iter().flat_map(|t| t.keys().cloned()).collect();
+    let uses_dep_syntax: BTreeSet<&str> = explicit
+        .into_iter()
+        .flat_map(|t| t.values())
+        .filter_map(|v| v.as_array())
+        .flatten()
+        .filter_map(|v| v.as_str()?.strip_prefix("dep:"))
+        .collect();
+    let optional = table
+        .get("dependencies")
+        .and_then(|d| d.as_table())
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| v.get("optional").and_then(|o| o.as_bool()) == Some(true))
+        .map(|(k, _)| k.as_str())
+        .filter(|k| !uses_dep_syntax.contains(k))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    features.extend(optional);
+    Ok(LocalPackage { name, features })
+}
+
+/// Where a dependency comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepSource {
+    /// crates.io, with this version requirement.
+    Version(String),
+    /// A local directory (absolute).
+    Path(PathBuf),
 }
 
 /// A dependency ready to be written into `[dependencies]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDep {
-    /// Canonical crates.io name.
+    /// Canonical package name.
     pub name: String,
-    /// Version requirement to write.
-    pub req: String,
+    pub source: DepSource,
     pub features: Vec<String>,
+    pub default_features: bool,
+    /// The name the script uses for the crate, when it isn't the package's
+    /// (a path dependency written as `utils@../helpers`): written as the
+    /// dependency's key, with `package = name`.
+    pub rename: Option<String>,
+}
+
+impl ResolvedDep {
+    fn new(name: String, source: DepSource, spec: &DepSpec) -> Self {
+        ResolvedDep {
+            name,
+            source,
+            features: spec.features.clone(),
+            default_features: spec.default_features,
+            rename: None,
+        }
+    }
 }
 
 /// Remembered resolutions, stored as JSON next to the generated manifest.
@@ -316,15 +400,29 @@ pub fn resolve(
     let mut out = Vec::with_capacity(specs.len());
 
     // Drop cache entries for crates no longer in the header.
-    cache.entries.retain(|name, _| specs.iter().any(|s| &s.name == name && s.req.is_none()));
+    cache
+        .entries
+        .retain(|name, _| specs.iter().any(|s| &s.name == name && s.req.is_none() && s.path.is_none()));
 
     for spec in specs {
-        if let Some(req) = &spec.req {
+        if let Some(path) = &spec.path {
+            let local = local_package(path).with_context(|| format!("path dependency `{}`", spec.name))?;
+            check_available(
+                &format!("{} at {}", local.name, path.display()),
+                &local.features,
+                &spec.features,
+            )
+            .with_context(|| format!("path dependency `{}`", spec.name))?;
+            let rename = (normalize(&local.name) != normalize(&spec.name)).then(|| spec.name.clone());
             out.push(ResolvedDep {
-                name: spec.name.clone(),
-                req: req.clone(),
-                features: spec.features.clone(),
+                rename,
+                ..ResolvedDep::new(local.name, DepSource::Path(path.clone()), spec)
             });
+            continue;
+        }
+
+        if let Some(req) = &spec.req {
+            out.push(ResolvedDep::new(spec.name.clone(), DepSource::Version(req.clone()), spec));
             continue;
         }
 
@@ -332,11 +430,7 @@ pub fn resolve(
             && let Some(hit) = cache.entries.get(&spec.name)
             && hit.features == spec.features
         {
-            out.push(ResolvedDep {
-                name: hit.package.clone(),
-                req: hit.version.clone(),
-                features: spec.features.clone(),
-            });
+            out.push(ResolvedDep::new(hit.package.clone(), DepSource::Version(hit.version.clone()), spec));
             continue;
         }
 
@@ -363,7 +457,7 @@ pub fn resolve(
                 features: spec.features.clone(),
             },
         );
-        out.push(ResolvedDep { name: package, req: version, features: spec.features.clone() });
+        out.push(ResolvedDep::new(package, DepSource::Version(version), spec));
     }
     Ok(out)
 }
@@ -552,12 +646,15 @@ this is not json
         let specs = [spec("serde[derive]"), spec("proc_macro2"), spec("rand@0.8")];
 
         let out = resolve(&specs, &*fake(&calls), None, &mut cache, false, &mut warnings).unwrap();
+        let summary: Vec<_> =
+            out.iter().map(|d| (d.name.as_str(), d.source.clone(), d.features.clone())).collect();
+        let v = |s: &str| DepSource::Version(s.into());
         assert_eq!(
-            out,
+            summary,
             vec![
-                ResolvedDep { name: "serde".into(), req: "1.0.200".into(), features: vec!["derive".into()] },
-                ResolvedDep { name: "proc-macro2".into(), req: "1.4.2".into(), features: vec![] },
-                ResolvedDep { name: "rand".into(), req: "0.8".into(), features: vec![] },
+                ("serde", v("1.0.200"), vec!["derive".to_string()]),
+                ("proc-macro2", v("1.4.2"), vec![]),
+                ("rand", v("0.8"), vec![]),
             ]
         );
         assert!(warnings.iter().any(|w| w.contains("`proc-macro2` for `proc_macro2`")));
@@ -606,6 +703,70 @@ this is not json
             .unwrap_err()
             .to_string();
         assert!(err.contains("does not have feature `derp`"), "{err}");
+    }
+
+    #[test]
+    fn path_dependencies_read_the_local_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("helpers");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(
+            lib.join("Cargo.toml"),
+            r#"[package]
+name = "my-helpers"
+version = "0.1.0"
+[features]
+fast = []
+json = ["dep:serde_json"]
+[dependencies]
+serde_json = { version = "1", optional = true }
+log = { version = "0.4", optional = true }
+regex = "1"
+"#,
+        )
+        .unwrap();
+        let local = local_package(&lib).unwrap();
+        assert_eq!(local.name, "my-helpers");
+        assert_eq!(local.features.iter().collect::<Vec<_>>(), ["fast", "json", "log"]);
+
+        let path_spec = |s: &str| {
+            let mut h = crate::header::parse(&format!("// deps: {s}")).unwrap();
+            h.resolve_paths(dir.path());
+            h.deps.remove(0)
+        };
+        let mut cache = ResolutionCache::default();
+        let run = |s: &str| {
+            resolve(&[path_spec(s)], &NeverIndex, None, &mut ResolutionCache::default(), false, &mut vec![])
+        };
+
+        // Same name (up to `-`/`_`): no rename. Never touches the index.
+        let out = run("my_helpers@./helpers[fast, -default]").unwrap();
+        assert_eq!(
+            out,
+            [ResolvedDep {
+                name: "my-helpers".into(),
+                source: DepSource::Path(dunce::canonicalize(&lib).unwrap()),
+                features: vec!["fast".into()],
+                default_features: false,
+                rename: None,
+            }]
+        );
+        resolve(&[path_spec("h@./helpers")], &NeverIndex, None, &mut cache, false, &mut vec![]).unwrap();
+        assert!(cache.entries.is_empty(), "path dependencies are not cached");
+        // Another name: the script's name becomes the key.
+        assert_eq!(run("utils@./helpers").unwrap()[0].rename.as_deref(), Some("utils"));
+
+        for (s, needle) in [
+            ("h@./helpers[nope]", "my-helpers at"),
+            ("h@./missing", "is not a directory"),
+            ("h@.", "has no Cargo.toml"),
+        ] {
+            let err = format!("{:#}", run(s).unwrap_err());
+            assert!(err.contains(needle) && err.contains("path dependency `h`"), "{s}: {err}");
+        }
+        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        let err = format!("{:#}", run("h@.").unwrap_err());
+        assert!(err.contains("has no `[package] name`"), "{err}");
     }
 
     #[test]

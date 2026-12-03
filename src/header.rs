@@ -18,28 +18,54 @@
 //!
 //! ```text
 //! name            -> latest compatible version is resolved from crates.io
-//! name@REQ        -> REQ is any Cargo version requirement, used verbatim
+//! name@REQ        -> REQ is any Cargo version requirement, used verbatim,
+//!                    including several comparators (`name@>=1.2, <1.5`)
+//! name@PATH       -> a local crate (`name@../mylib`), relative to the script
 //! name[f1, f2]    -> enable features f1 and f2
+//! name[-default]  -> turn off the crate's default features
 //! name@REQ[f1]    -> both (the `[..]` and `@..` parts may appear in either order)
 //! !name           -> never infer this crate (overrides a wrong guess)
 //! ```
+//!
+//! A comma separates entries unless the next thing after it is a version
+//! comparator (`<`, `>`, `=`, `~`, `^`, `*` or a digit): no crate name can
+//! start with one, so `a@>=1.2, <1.5` is a single requirement. A path is
+//! anything after `@` that starts with `.`, `/`, `\` or `~/`, has a `/` or
+//! `\` in it, or starts with a Windows drive (`C:`). A requirement or path
+//! with characters the grammar uses (`,`, `[`, `@`) can be double-quoted:
+//! `name@"../odd, dir"`.
+
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
 /// One dependency as written in the header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepSpec {
-    /// Crate name as written by the user (may use `_` where crates.io uses `-`).
+    /// Crate name as written by the user (may use `_` where crates.io uses
+    /// `-`). For a path dependency, the name the code uses for it.
     pub name: String,
     /// Explicit version requirement, if the user gave one.
     pub req: Option<String>,
+    /// Directory of a local crate. Relative paths are relative to the
+    /// script's directory; see [`Header::resolve_paths`]. Never set
+    /// together with `req`.
+    pub path: Option<PathBuf>,
     /// Features to enable, in the order first written, deduplicated.
     pub features: Vec<String>,
+    /// `false` for `name[-default]`.
+    pub default_features: bool,
 }
 
 impl DepSpec {
     pub fn new(name: &str) -> Self {
-        DepSpec { name: name.to_string(), req: None, features: Vec::new() }
+        DepSpec {
+            name: name.to_string(),
+            req: None,
+            path: None,
+            features: Vec::new(),
+            default_features: true,
+        }
     }
 }
 
@@ -50,6 +76,23 @@ pub struct Header {
     pub edition: Option<String>,
     /// Crates written as `!name`: dependency inference must never add them.
     pub exclude: Vec<String>,
+}
+
+impl Header {
+    /// Make relative path dependencies absolute, relative to `script_dir`
+    /// (the directory of the script, symlinks resolved), and expand `~/`.
+    pub fn resolve_paths(&mut self, script_dir: &std::path::Path) {
+        for dep in &mut self.deps {
+            let Some(path) = &dep.path else { continue };
+            let expanded = match path.strip_prefix("~") {
+                Ok(rest) => dirs::home_dir().map(|h| h.join(rest)),
+                Err(_) => None,
+            };
+            let joined = script_dir.join(expanded.as_ref().unwrap_or(path));
+            // Tidy `..` away when the directory exists; Cargo reports a missing one.
+            dep.path = Some(dunce::canonicalize(&joined).unwrap_or(joined));
+        }
+    }
 }
 
 const EDITIONS: &[&str] = &["2015", "2018", "2021", "2024"];
@@ -145,29 +188,53 @@ fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
     text[keyword.len()..].trim_start().strip_prefix(':')
 }
 
-/// Split on commas that are not inside `[...]`.
+/// Can `c` start a version comparator? No crate name starts with one.
+fn starts_comparator(c: char) -> bool {
+    matches!(c, '<' | '>' | '=' | '~' | '^' | '*') || c.is_ascii_digit()
+}
+
+/// Split on commas that separate entries: not inside `[...]` or `"..."`,
+/// and not followed by another comparator of the same requirement.
 fn split_top_level(list: &str) -> Result<Vec<&str>> {
     let mut out = Vec::new();
     let mut depth = 0usize;
+    let mut quoted = false;
     let mut start = 0;
     for (i, c) in list.char_indices() {
         match c {
+            '"' => quoted = !quoted,
+            _ if quoted => {}
             '[' => depth += 1,
             ']' => {
                 depth = depth.checked_sub(1).context("unmatched `]`")?;
             }
             ',' if depth == 0 => {
+                if list[i + 1..].trim_start().starts_with(starts_comparator) {
+                    continue;
+                }
                 out.push(&list[start..i]);
                 start = i + 1;
             }
             _ => {}
         }
     }
+    if quoted {
+        bail!("unclosed `\"`");
+    }
     if depth != 0 {
         bail!("unclosed `[` in feature list");
     }
     out.push(&list[start..]);
     Ok(out)
+}
+
+/// Does the text after `@` name a directory rather than a version?
+fn is_path(value: &str) -> bool {
+    let b = value.as_bytes();
+    // `~0.4` is a tilde requirement; only `~/...` is the home directory.
+    value.starts_with(['.', '/', '\\'])
+        || value.contains(['/', '\\'])
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
 /// Parse a single entry such as `serde@1.0[derive, rc]`.
@@ -181,21 +248,40 @@ pub fn parse_dep(item: &str) -> Result<DepSpec> {
     let mut rest = item[name_end..].trim_start();
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix('@') {
-            if spec.req.is_some() {
-                bail!("`{name}` has more than one version requirement");
+            if spec.req.is_some() || spec.path.is_some() {
+                bail!("`{name}` has more than one version requirement or path");
             }
-            let end = after.find(['[', '@']).unwrap_or(after.len());
-            let req = after[..end].trim();
-            if req.is_empty() {
-                bail!("`{name}@` is missing a version requirement");
+            let after = after.trim_start();
+            let (value, next) = match after.strip_prefix('"') {
+                Some(q) => {
+                    let end = q.find('"').context("unclosed `\"`")?;
+                    (&q[..end], &q[end + 1..])
+                }
+                None => {
+                    let end = after.find(['[', '@']).unwrap_or(after.len());
+                    (&after[..end], &after[end..])
+                }
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                bail!("`{name}@` is missing a version requirement or path");
             }
-            semver::VersionReq::parse(req)
-                .with_context(|| format!("`{req}` is not a valid version requirement"))?;
-            spec.req = Some(req.to_string());
-            rest = after[end..].trim_start();
+            if is_path(value) {
+                spec.path = Some(PathBuf::from(value));
+            } else {
+                semver::VersionReq::parse(value).with_context(|| {
+                    format!("`{value}` is not a valid version requirement (write a path as `./{value}`)")
+                })?;
+                spec.req = Some(value.to_string());
+            }
+            rest = next.trim_start();
         } else if let Some(after) = rest.strip_prefix('[') {
             let end = after.find(']').context("unclosed `[` in feature list")?;
             for feature in after[..end].split(',').map(str::trim).filter(|f| !f.is_empty()) {
+                if feature == "-default" {
+                    spec.default_features = false;
+                    continue;
+                }
                 validate_feature_name(feature)?;
                 if !spec.features.iter().any(|f| f == feature) {
                     spec.features.push(feature.to_string());
@@ -222,6 +308,18 @@ fn merge(deps: &mut Vec<DepSpec>, new: DepSpec) -> Result<()> {
         (None, Some(b)) => existing.req = Some(b),
         _ => {}
     }
+    match (&existing.path, new.path) {
+        (Some(a), Some(b)) if *a != b => {
+            bail!("`{}` is listed with conflicting paths `{}` and `{}`", new.name, a.display(), b.display())
+        }
+        (None, Some(b)) => existing.path = Some(b),
+        _ => {}
+    }
+    if existing.req.is_some() && existing.path.is_some() {
+        bail!("`{}` is listed with both a version requirement and a path", new.name);
+    }
+    // Opting out of default features is deliberate, so it wins.
+    existing.default_features &= new.default_features;
     for f in new.features {
         if !existing.features.contains(&f) {
             existing.features.push(f);
@@ -252,6 +350,9 @@ pub fn validate_crate_name(name: &str) -> Result<()> {
 }
 
 fn validate_feature_name(feature: &str) -> Result<()> {
+    if feature.starts_with('-') {
+        bail!("invalid feature name `{feature}` (only `-default` can be turned off)");
+    }
     let ok = feature.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | '/' | ':'));
     if !ok {
         bail!("invalid feature name `{feature}`");
@@ -265,9 +366,9 @@ mod tests {
 
     fn dep(name: &str, req: Option<&str>, features: &[&str]) -> DepSpec {
         DepSpec {
-            name: name.into(),
             req: req.map(Into::into),
             features: features.iter().map(|s| s.to_string()).collect(),
+            ..DepSpec::new(name)
         }
     }
 
@@ -320,12 +421,91 @@ mod tests {
     }
 
     #[test]
-    fn multi_comparator_requirements_are_rejected() {
-        // A comma inside a requirement is ambiguous with the list separator,
-        // so `<1.5` is parsed as a crate name and rejected. Documented
-        // limitation of the first-approximation header format.
-        let err = format!("{:#}", parse("// deps: a@>=1.2, <1.5").unwrap_err());
-        assert!(err.contains("must start with an ASCII letter"), "{err}");
+    fn multi_comparator_requirements() {
+        // A comma followed by a comparator continues the requirement, since
+        // no crate name can start with one.
+        assert_eq!(
+            deps("// deps: a@>=1.2, <1.5, b, c@>= 1, < 2 [x], d@\">=0.3, <0.5\""),
+            vec![
+                dep("a", Some(">=1.2, <1.5"), &[]),
+                dep("b", None, &[]),
+                dep("c", Some(">= 1, < 2"), &["x"]),
+                dep("d", Some(">=0.3, <0.5"), &[]),
+            ]
+        );
+        assert_eq!(deps("// deps: a@1, 2"), vec![dep("a", Some("1, 2"), &[])]);
+        // A comma-separated requirement inside features still splits features.
+        assert_eq!(deps("// deps: a[x, y]@>=1, <3"), vec![dep("a", Some(">=1, <3"), &["x", "y"])]);
+    }
+
+    fn path_dep(name: &str, path: &str) -> DepSpec {
+        DepSpec { path: Some(PathBuf::from(path)), ..DepSpec::new(name) }
+    }
+
+    #[test]
+    fn path_dependencies() {
+        assert_eq!(
+            deps(
+                r#"// deps: a@../a, b@./b[x], c@/abs/c, d@~/d, e@sub/e, f@C:\f, g@"../odd, [dir]@", h@..\h"#
+            ),
+            vec![
+                path_dep("a", "../a"),
+                DepSpec { features: vec!["x".into()], ..path_dep("b", "./b") },
+                path_dep("c", "/abs/c"),
+                path_dep("d", "~/d"),
+                path_dep("e", "sub/e"),
+                path_dep("f", r"C:\f"),
+                path_dep("g", "../odd, [dir]@"),
+                path_dep("h", r"..\h"),
+            ]
+        );
+        // `..` alone is a path too.
+        assert_eq!(deps("// deps: up@.."), vec![path_dep("up", "..")]);
+        // A bare word is neither a version nor (without `./`) a path.
+        let err = format!("{:#}", parse("// deps: a@mylib").unwrap_err());
+        assert!(err.contains("write a path as `./mylib`"), "{err}");
+        for (src, needle) in [
+            ("// deps: a@../a@1", "more than one version requirement or path"),
+            ("// deps: a@1\n// deps: a@../a", "both a version requirement and a path"),
+            ("// deps: a@../a\n// deps: a@../b", "conflicting paths"),
+            ("// deps: a@\"../a", "unclosed `\"`"),
+        ] {
+            let err = format!("{:#}", parse(src).unwrap_err());
+            assert!(err.contains(needle), "for {src:?} expected {needle:?} in {err:?}");
+        }
+        // The same path twice merges.
+        assert_eq!(deps("// deps: a@../a\n// deps: a@../a[x]").len(), 1);
+    }
+
+    #[test]
+    fn resolving_relative_paths() {
+        let mut h = parse("// deps: a@../a, b@/abs/b, c@~/c, d").unwrap();
+        h.resolve_paths(std::path::Path::new("/scripts/dir"));
+        let paths: Vec<_> = h.deps.iter().map(|d| d.path.clone()).collect();
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(
+            paths,
+            [
+                Some(PathBuf::from("/scripts/dir/../a")),
+                Some(PathBuf::from("/abs/b")),
+                Some(home.join("c")),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn default_features_off() {
+        let h = deps("// deps: tokio[-default, rt], serde");
+        assert_eq!(
+            h,
+            vec![DepSpec { default_features: false, ..dep("tokio", None, &["rt"]) }, dep("serde", None, &[])]
+        );
+        // Merging: turning defaults off anywhere wins.
+        let h = deps("// deps: a[x]\n// deps: a[-default]");
+        assert_eq!(h, vec![DepSpec { default_features: false, ..dep("a", None, &["x"]) }]);
+        let err = format!("{:#}", parse("// deps: a[-x]").unwrap_err());
+        assert!(err.contains("only `-default` can be turned off"), "{err}");
     }
 
     #[test]
@@ -435,10 +615,10 @@ mod tests {
             ("// deps: foo.bar", "invalid character"),
             ("// deps: serde[derive", "unclosed `[`"),
             ("// deps: serde]", "unmatched `]`"),
-            ("// deps: serde@", "missing a version requirement"),
+            ("// deps: serde@", "missing a version requirement or path"),
             ("// deps: serde@not-a-version", "not a valid version requirement"),
             ("// deps: serde[de rive]", "invalid feature name"),
-            ("// deps: serde@1@2", "more than one version requirement"),
+            ("// deps: serde@1@2", "more than one version requirement or path"),
             ("// deps: serde[derive]x", "unexpected `x`"),
         ] {
             let err = format!("{:#}", parse(src).unwrap_err());

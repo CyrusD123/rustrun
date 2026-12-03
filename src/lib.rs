@@ -73,7 +73,8 @@ fn load_script(opts: &Options) -> Result<Script> {
         bail!("`{}` is not a file", opts.script.display());
     }
     let source = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let header = header::parse(&source)?;
+    let mut header = header::parse(&source)?;
+    header.resolve_paths(script_dir(&path));
     let cache_root = opts.cache_dir.clone().unwrap_or_else(project::default_cache_root);
     let project_dir = project::project_dir(&cache_root, &path);
     std::fs::create_dir_all(&project_dir).with_context(|| format!("creating {}", project_dir.display()))?;
@@ -108,7 +109,7 @@ fn prepare(ctx: &Ctx, specs: &[DepSpec], update: bool, warnings: &mut Vec<String
     let script = &ctx.script;
     let cache_path = script.project_dir.join("resolved.json");
     let mut cache = resolve::ResolutionCache::load(&cache_path);
-    let rustc = if specs.iter().any(|d| d.req.is_none()) { ctx.rustc() } else { None };
+    let rustc = if specs.iter().any(|d| d.req.is_none() && d.path.is_none()) { ctx.rustc() } else { None };
     let deps = resolve::resolve(specs, &ctx.index, rustc, &mut cache, update, warnings)?;
     cache.save(&cache_path)?;
 
@@ -224,6 +225,9 @@ fn exec(bin: &Path, script: &Path, args: &[OsString]) -> Result<i32> {
 /// Does `feature` exist on the version of `spec` we would use? Only needed
 /// for the feature table; rustc's own "gated behind" notes are always right.
 fn feature_exists(ctx: &Ctx, spec: &DepSpec, feature: &str) -> Result<bool> {
+    if let Some(path) = &spec.path {
+        return Ok(resolve::local_package(path)?.features.contains(feature));
+    }
     let Some((_, entries)) = resolve::find(&ctx.index, &spec.name)? else { return Ok(false) };
     let req = spec.req.as_deref().map(semver::VersionReq::parse).transpose()?;
     let sel = resolve::select_version(&entries, req.as_ref(), ctx.rustc())?;

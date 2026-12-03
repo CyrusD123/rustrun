@@ -101,7 +101,7 @@ impl InferredState {
                     }
                 }
                 None if c.inferred => {
-                    specs.push(DepSpec { name: name.clone(), req: None, features: c.features.clone() })
+                    specs.push(DepSpec { features: c.features.clone(), ..DepSpec::new(name) })
                 }
                 None => {}
             }

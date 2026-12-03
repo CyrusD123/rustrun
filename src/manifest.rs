@@ -11,7 +11,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::resolve::ResolvedDep;
+use crate::resolve::{DepSource, ResolvedDep};
 
 pub const DEFAULT_EDITION: &str = "2024";
 
@@ -38,6 +38,34 @@ fn key(s: &str) -> String {
     }
 }
 
+/// The value of one `[dependencies]` entry: a bare version string when
+/// that's all there is, otherwise an inline table.
+fn dependency(dep: &ResolvedDep) -> Result<String> {
+    let mut fields = Vec::new();
+    match &dep.source {
+        DepSource::Version(req) => fields.push(format!("version = {}", quote(req))),
+        DepSource::Path(path) => {
+            let path =
+                path.to_str().with_context(|| format!("path {} is not valid UTF-8", path.display()))?;
+            fields.push(format!("path = {}", quote(path)));
+        }
+    }
+    if dep.rename.is_some() {
+        fields.push(format!("package = {}", quote(&dep.name)));
+    }
+    if !dep.default_features {
+        fields.push("default-features = false".into());
+    }
+    if !dep.features.is_empty() {
+        let features: Vec<String> = dep.features.iter().map(|f| quote(f)).collect();
+        fields.push(format!("features = [{}]", features.join(", ")));
+    }
+    Ok(match (&dep.source, fields.len()) {
+        (DepSource::Version(req), 1) => quote(req),
+        _ => format!("{{ {} }}", fields.join(", ")),
+    })
+}
+
 pub fn render(input: &ManifestInput) -> Result<String> {
     let script = input
         .script_path
@@ -62,17 +90,11 @@ pub fn render(input: &ManifestInput) -> Result<String> {
 
     out.push_str("[dependencies]\n");
     for dep in input.deps {
-        if dep.features.is_empty() {
-            out.push_str(&format!("{} = {}\n", key(&dep.name), quote(&dep.req)));
-        } else {
-            let features: Vec<String> = dep.features.iter().map(|f| quote(f)).collect();
-            out.push_str(&format!(
-                "{} = {{ version = {}, features = [{}] }}\n",
-                key(&dep.name),
-                quote(&dep.req),
-                features.join(", ")
-            ));
-        }
+        out.push_str(&format!(
+            "{} = {}\n",
+            key(dep.rename.as_deref().unwrap_or(&dep.name)),
+            dependency(dep)?
+        ));
     }
 
     // An empty workspace table makes this package its own workspace root, so
@@ -89,8 +111,10 @@ mod tests {
     fn dep(name: &str, req: &str, features: &[&str]) -> ResolvedDep {
         ResolvedDep {
             name: name.into(),
-            req: req.into(),
+            source: DepSource::Version(req.into()),
             features: features.iter().map(|s| s.to_string()).collect(),
+            default_features: true,
+            rename: None,
         }
     }
 
@@ -143,6 +167,26 @@ mod tests {
         let f: Vec<_> =
             deps["serde"]["features"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         assert_eq!(f, ["derive", "rc"]);
+    }
+
+    #[test]
+    fn paths_renames_and_default_features() {
+        let local = ResolvedDep {
+            source: DepSource::Path(PathBuf::from(r"C:\libs\my helpers")),
+            rename: Some("utils".into()),
+            ..dep("my-helpers", "", &["fast"])
+        };
+        let no_default = ResolvedDep { default_features: false, ..dep("tokio", "1.40.0", &[]) };
+        let m = render_with("/s.rs", &[local, no_default]);
+        let deps = m["dependencies"].as_table().unwrap();
+        assert!(!deps.contains_key("my-helpers"));
+        let utils = deps["utils"].as_table().unwrap();
+        assert_eq!(utils["path"].as_str(), Some(r"C:\libs\my helpers"));
+        assert_eq!(utils["package"].as_str(), Some("my-helpers"));
+        assert!(!utils.contains_key("version"));
+        assert_eq!(utils["features"].as_array().unwrap().len(), 1);
+        assert_eq!(deps["tokio"]["version"].as_str(), Some("1.40.0"));
+        assert_eq!(deps["tokio"]["default-features"].as_bool(), Some(false));
     }
 
     #[test]
