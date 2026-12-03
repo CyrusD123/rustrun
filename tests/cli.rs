@@ -186,6 +186,16 @@ fn clean_removes_cached_project() {
     assert!(f.projects().is_empty());
 }
 
+#[test]
+fn relative_cache_dir_works() {
+    let f = Fixture::new();
+    f.write("r.rs", "fn main() { println!(\"ok\"); }\n");
+    let out = f.cmd().env("RUSTRUN_CACHE_DIR", "../rel-cache").arg("r.rs").output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "ok\n");
+    assert!(f.path("../rel-cache/projects").is_dir());
+}
+
 // ---------------------------------------------------------------- manifest / versions
 
 #[test]

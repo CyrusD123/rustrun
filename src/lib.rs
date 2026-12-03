@@ -75,10 +75,17 @@ fn load_script(opts: &Options) -> Result<Script> {
     let source = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let mut header = header::parse(&source)?;
     header.resolve_paths(script_dir(&path));
-    let cache_root = opts.cache_dir.clone().unwrap_or_else(project::default_cache_root);
+    let cache_root = cache_root(opts)?;
     let project_dir = project::project_dir(&cache_root, &path);
     std::fs::create_dir_all(&project_dir).with_context(|| format!("creating {}", project_dir.display()))?;
     Ok(Script { path, header, project_dir })
+}
+
+/// The cache root, made absolute: Cargo runs from inside it, where a
+/// relative path would no longer point at the same place.
+fn cache_root(opts: &Options) -> Result<PathBuf> {
+    let root = opts.cache_dir.clone().unwrap_or_else(project::default_cache_root);
+    std::path::absolute(&root).with_context(|| format!("invalid cache directory `{}`", root.display()))
 }
 
 /// Shared, lazily initialised resources for one run.
@@ -538,7 +545,7 @@ pub fn run(opts: &Options) -> Result<i32> {
     if opts.clean {
         let script = dunce::canonicalize(&opts.script)
             .with_context(|| format!("cannot find script `{}`", opts.script.display()))?;
-        let root = opts.cache_dir.clone().unwrap_or_else(project::default_cache_root);
+        let root = cache_root(opts)?;
         let dir = project::project_dir(&root, &script);
         if dir.exists() {
             std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
