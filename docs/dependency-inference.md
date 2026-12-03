@@ -1,6 +1,6 @@
 # Design: inferring dependencies without a header
 
-Status: **implemented** (first version). This is roadmap item 2: work out
+Status: **implemented** (first version; see [ROADMAP.md](../ROADMAP.md)). Work out
 which crates a script uses from its `use` statements, namespaced paths and
 macros, so the `// deps:` header becomes optional. See
 [What was built](#what-was-built) for how the implementation differs from the
@@ -180,8 +180,8 @@ build that uses any newly inferred crate:
 
 - list the inferred crates (with versions) and ask for confirmation; `--yes`
   skips this for non-interactive use;
-- warn about crates that are very new, have few downloads, or sit within one
-  edit of a popular crate's name;
+- warn about crates that are very new or have few downloads (name
+  similarity to popular crates was considered and dropped; see Known gaps);
 - never prompt again for crates already confirmed (they're in `resolved.json`).
 
 ## Interaction with the header
@@ -266,9 +266,14 @@ Other decisions:
    plausible crate. What's left: library names that follow no pattern, and renamed
    dependencies. Both need the header; a generated table (see below) would
    cover the first.
-2. **Typosquats of popular crates** (`serde_jsno`) are only caught by the
-   download and age checks, not by name similarity. That would need a
-   bundled list of popular crate names.
+2. **Typosquats of popular crates** (`serde_jsno`): *covered by the
+   download and age checks; no name-similarity check, by decision.* LLMs
+   rarely misspell real crate names. They invent plausible new ones
+   (slopsquatting), which aren't one edit from a popular name, and a
+   squatted crate is almost always new or rarely downloaded. Comparing
+   names would need a bundled list of popular crates. That list goes stale
+   between releases, and a stale list refuses legitimate new crates under
+   `--yes`.
 3. **API version mismatch** (code written for an older major version) isn't
    handled.
 4. **`#[cfg]`-disabled code** is invisible to rustc on this platform, so
